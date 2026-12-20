@@ -16,15 +16,7 @@ class music_cog(commands.Cog):
         # 2d array containing [song, channel]
         self.music_queue = []
         self.ydl_opts = {
-            # YouTube currently rejects direct audio from its default
-            # android_vr client. The Android client's combined format 18
-            # remains playable; FFmpeg discards its video stream below.
-            'format': '18/bestaudio/best',
-            'extractor_args': {
-                'youtube': {
-                    'player_client': ['android'],
-                },
-            },
+            'format': 'bestaudio/best',
             'noplaylist': False,
             'ignoreerrors': True,
             'quiet': True,
@@ -40,6 +32,7 @@ class music_cog(commands.Cog):
         }
         self.track_ydl_opts = {
             **self.ydl_opts,
+            'ignoreerrors': False,
             'extract_flat': False,
             'noplaylist': True,
         }
@@ -165,9 +158,9 @@ class music_cog(commands.Cog):
     async def play_next(self):
         await self.play_music()
 
-    # infinite loop checking 
     async def play_music(self, interaction: discord.Interaction | None = None):
-        if len(self.music_queue) > 0:
+        failures = 0
+        while self.music_queue:
             self.is_playing = True
             song, voice_channel = self.music_queue.pop(0)
 
@@ -199,9 +192,15 @@ class music_cog(commands.Cog):
                 m_url = await loop.run_in_executor(None, self._blocking_resolve_stream, song)
             except Exception as e:
                 print(f"Error loading stream for {song['title']}: {e}")
+                failures += 1
+                if failures < 3 and self.music_queue:
+                    continue
+                self.is_playing = False
                 if interaction is not None:
-                    await interaction.followup.send(f"Could not load **{song['title']}**. Skipping it.")
-                await self.play_music(interaction)
+                    message = f"Could not load {failures} queued track(s)."
+                    if self.music_queue:
+                        message += " Playback stopped. Remaining tracks are queued. Use /play to try again."
+                    await interaction.followup.send(message)
                 return
 
             if self.vc == None or not self.vc.is_connected():
@@ -219,8 +218,8 @@ class music_cog(commands.Cog):
                 if interaction is not None:
                     await interaction.followup.send("Connected to voice, but playback could not start.")
                 self.is_playing = False
-        else:
-            self.is_playing = False
+            return
+        self.is_playing = False
     
     async def async_add_songs(self, interaction, query, voice_channel, play_next, shuffle):
         songlist = await self.search_yt(query)
