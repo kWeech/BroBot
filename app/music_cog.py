@@ -5,6 +5,18 @@ from yt_dlp import YoutubeDL
 import random
 import asyncio
 
+class BufferedAudio(discord.FFmpegPCMAudio):
+    """Keep the first decoded frame for Discord after checking the stream."""
+    def prime(self):
+        self.first_frame = super().read()
+        return bool(self.first_frame)
+
+    def read(self):
+        if self.first_frame:
+            frame, self.first_frame = self.first_frame, None
+            return frame
+        return super().read()
+
 class music_cog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
@@ -32,13 +44,15 @@ class music_cog(commands.Cog):
         }
         self.track_ydl_opts = {
             **self.ydl_opts,
+            # The default TV client can return URLs that FFmpeg rejects with 403.
+            'extractor_args': {'youtube': {'player_client': ['visionos']}},
             'ignoreerrors': False,
             'extract_flat': False,
             'noplaylist': True,
         }
 
         self.FFMPEG_OPTIONS = {
-            'before_options': '-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
+            'before_options': '-rw_timeout 10000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5',
             'options': '-vn -bufsize 512k'
         }
 
@@ -87,8 +101,8 @@ class music_cog(commands.Cog):
             song = self._entry_to_song(entries[0])
             return [song] if song else []
 
-    def _blocking_resolve_stream(self, song):
-        with YoutubeDL(self.track_ydl_opts) as ydl:
+    def _blocking_resolve_stream(self, song, options):
+        with YoutubeDL(options) as ydl:
             info = ydl.extract_info(song['source'], download=False)
 
         if not info:
@@ -106,6 +120,24 @@ class music_cog(commands.Cog):
             raise RuntimeError(f"No playable stream found for {song['title']}")
 
         return stream_url
+
+    def _blocking_open_audio(self, song):
+        fallback = {**self.track_ydl_opts,
+                    'extractor_args': {'youtube': {'player_client': ['tv_simply']}}}
+        for options in (self.track_ydl_opts, fallback):
+            audio = None
+            try:
+                url = self._blocking_resolve_stream(song, options)
+                audio = BufferedAudio(url, **self.FFMPEG_OPTIONS)
+                if audio.prime():
+                    return audio
+                raise RuntimeError("FFmpeg returned no audio")
+            except Exception as exc:
+                if audio is not None:
+                    audio.cleanup()
+                if options is fallback:
+                    raise
+                print(f"Retrying {song['title']} with another client: {exc}")
 
     def _requeue_song_front(self, song, voice_channel):
         self.music_queue.insert(0, [song, voice_channel])
@@ -176,8 +208,19 @@ class music_cog(commands.Cog):
                             await interaction.followup.send("Could not connect to the voice channel.")
                         self.is_playing = False
                         return
-                else:
+                elif self.vc.channel != voice_channel:
                     await self.vc.move_to(voice_channel)
+                # discord.py can finish connecting before DAVE is ready.
+                state = self.vc._connection
+                if state.dave_protocol_version:
+                    for _ in range(100):
+                        if state.can_encrypt:
+                            break
+                        await asyncio.sleep(0.1)
+                    print(f"Discord voice DAVE v{state.dave_protocol_version} ready={state.can_encrypt}")
+                    if not state.can_encrypt:
+                        await self.vc.disconnect(force=True)
+                        raise RuntimeError("Discord voice encryption did not become ready")
             except Exception as e:
                 print(f"Voice connection error: {e}")
                 self._requeue_song_front(song, voice_channel)
@@ -189,7 +232,7 @@ class music_cog(commands.Cog):
             # Only resolve the stream when the song is about to play.
             loop = asyncio.get_running_loop()
             try:
-                m_url = await loop.run_in_executor(None, self._blocking_resolve_stream, song)
+                audio = await loop.run_in_executor(None, self._blocking_open_audio, song)
             except Exception as e:
                 print(f"Error loading stream for {song['title']}: {e}")
                 failures += 1
@@ -204,6 +247,7 @@ class music_cog(commands.Cog):
                 return
 
             if self.vc == None or not self.vc.is_connected():
+                audio.cleanup()
                 self._requeue_song_front(song, voice_channel)
                 if interaction is not None:
                     await interaction.followup.send("Lost the voice connection before playback started.")
@@ -211,8 +255,9 @@ class music_cog(commands.Cog):
                 return
 
             try:
-                self.vc.play(discord.FFmpegPCMAudio(m_url, **self.FFMPEG_OPTIONS), after=self._after_song)
+                self.vc.play(audio, after=self._after_song)
             except discord.ClientException as e:
+                audio.cleanup()
                 print(f"Playback start error: {e}")
                 self._requeue_song_front(song, voice_channel)
                 if interaction is not None:

@@ -1,4 +1,5 @@
 discord.py[voice]==2.7.1
-davey>=0.1.4
+# discord.py 2.7.1 uses the pre-0.2 DAVE transition API.
+davey==0.1.7
 python-dotenv==1.1.1
 yt-dlp[default]==2026.12.12
